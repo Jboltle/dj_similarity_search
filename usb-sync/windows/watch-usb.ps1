@@ -32,10 +32,15 @@ function Notify($title, $text) {
 }
 
 function Get-Node {
-    $cmd = Get-Command node -ErrorAction SilentlyContinue
-    if ($cmd) { return $cmd.Source }
-    foreach ($p in @("$env:ProgramFiles\nodejs\node.exe", "$env:LOCALAPPDATA\Programs\nodejs\node.exe")) {
-        if (Test-Path $p) { return $p }
+    # Use the first node.exe that is new enough (22.13+); an older one earlier on PATH is skipped.
+    $check = 'const[a,b]=process.versions.node.split(/[.]/).map(Number);process.exit(a>22||(a===22&&b>=13)?0:1)'
+    $candidates = @(Get-Command node -All -ErrorAction SilentlyContinue | ForEach-Object { $_.Source })
+    $candidates += @("$env:ProgramFiles\nodejs\node.exe", "$env:LOCALAPPDATA\Programs\nodejs\node.exe")
+    foreach ($p in ($candidates | Select-Object -Unique)) {
+        if ($p -and (Test-Path $p)) {
+            & $p -e $check 2>$null
+            if ($LASTEXITCODE -eq 0) { return $p }
+        }
     }
     return $null
 }
@@ -50,20 +55,23 @@ function Test-VirtualDJ { [bool](Get-Process -Name 'virtualdj' -ErrorAction Sile
 
 function Invoke-Sync($root, $reason) {
     $node = Get-Node
-    if (-not $node) { Write-Log 'Node.js not found; install Node 22.13+ from nodejs.org'; Notify 'DJLinkSync' 'Node.js is not installed.'; return }
+    if (-not $node) { Write-Log 'Node.js 22.13+ not found'; Notify 'DJLinkSync failed' 'Node.js 22.13 or newer is needed. Run Setup-Windows.cmd on the USB again.'; return }
     $script = Join-Path $root 'DJLinkSync\usb-link-sync.mjs'
     Write-Log "sync $root ($reason)"
-    $out = & $node --no-warnings $script --usb $root 2>&1 | Out-String
+    $out = (& $node --no-warnings $script --usb $root 2>&1 | ForEach-Object { "$_" }) -join "`n"
     $code = $LASTEXITCODE
     Write-Log $out.Trim()
     if ($code -eq 0) {
         $summary = ($out -split "`n")[0] -replace '^\S+ \[[^\]]+\] ', ''
         Notify 'Linked tracks synced' $summary
     } elseif ($code -ne 3) {
-        Notify 'DJLinkSync failed' 'See %LOCALAPPDATA%\DJLinkSync\watcher.log'
+        $reason = ($out -split "`n" | Where-Object { $_.Trim() } | Select-Object -Last 1)
+        Notify 'DJLinkSync failed' $reason
     }
 }
 
+$mutex = New-Object System.Threading.Mutex($false, 'Local\DJLinkSyncWatcher')
+if (-not $mutex.WaitOne(0)) { exit 0 }
 Write-Log 'watcher started'
 $known = @{}
 $pending = @{}

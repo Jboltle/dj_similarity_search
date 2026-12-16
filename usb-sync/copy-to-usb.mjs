@@ -20,7 +20,7 @@ fs.copyFileSync(path.join(here, 'usb-link-sync.mjs'), path.join(dest, 'usb-link-
 for (const sub of ['windows', 'mac']) {
   fs.cpSync(path.join(here, sub), path.join(dest, sub), { recursive: true });
 }
-for (const f of ['README.md', 'Setup-Windows.cmd', 'Setup-Mac.command']) {
+for (const f of ['README.md', 'Setup-Windows.cmd', 'Setup-Mac.command', 'check-node.cjs']) {
   fs.copyFileSync(path.join(here, f), path.join(dest, f));
 }
 fs.chmodSync(path.join(dest, 'Setup-Mac.command'), 0o755);

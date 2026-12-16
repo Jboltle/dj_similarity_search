@@ -5,14 +5,15 @@ export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
 echo "DJLinkSync setup"
 echo
 
-if ! command -v node >/dev/null; then
+node_ok() { command -v node >/dev/null && node ./check-node.cjs; }
+if ! node_ok; then
   if command -v brew >/dev/null; then
-    echo "Node.js is not installed. Installing it with Homebrew..."
-    brew install node
+    echo "Node.js is missing or older than 22.13. Installing the current version with Homebrew..."
+    brew install node || brew upgrade node
   fi
 fi
-if ! command -v node >/dev/null; then
-  echo "Node.js is not installed. Opening the download page."
+if ! node_ok; then
+  echo "Node.js 22.13 or newer is needed. Opening the download page."
   echo "Install it, then double-click this file again."
   open "https://nodejs.org"
   read -r -p "Press Return to close."

@@ -37,7 +37,16 @@ let DatabaseSync;
 try {
   ({ DatabaseSync } = await import('node:sqlite'));
 } catch {
-  console.error('This needs Node.js 22.13 or newer (for the built-in node:sqlite module).');
+  // Node 22.5-22.12 has node:sqlite behind a flag: re-run with it.
+  const [maj, min] = process.versions.node.split('.').map(Number);
+  if ((maj === 22 && min >= 5) || maj === 23) {
+    if (!process.execArgv.includes('--experimental-sqlite')) {
+      const { spawnSync } = await import('node:child_process');
+      const r = spawnSync(process.execPath, ['--experimental-sqlite', '--no-warnings', ...process.execArgv, ...process.argv.slice(1)], { stdio: 'inherit' });
+      process.exit(r.status ?? 1);
+    }
+  }
+  console.error(`Node.js ${process.versions.node} is too old. Install Node.js 22.13 or newer (run the setup file again to update it).`);
   process.exit(2);
 }
 

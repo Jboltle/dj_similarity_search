@@ -4,16 +4,19 @@ cd /d "%~dp0"
 echo DJLinkSync setup
 echo.
 
-where node >nul 2>nul
+set "NODECHECK=node "%~dp0check-node.cjs""
+%NODECHECK% >nul 2>nul
 if errorlevel 1 (
-  echo Node.js is not installed. Installing it now...
+  echo Node.js is missing or older than 22.13. Installing the current version...
   winget install -e --id OpenJS.NodeJS.LTS --accept-package-agreements --accept-source-agreements
-  set "PATH=%PATH%;%ProgramFiles%\nodejs"
+  winget upgrade -e --id OpenJS.NodeJS.LTS --accept-package-agreements --accept-source-agreements >nul 2>nul
+  set "PATH=%ProgramFiles%\nodejs;%PATH%"
 )
-where node >nul 2>nul
+%NODECHECK% >nul 2>nul
 if errorlevel 1 (
   echo.
-  echo Could not install Node.js automatically.
+  echo Could not install Node.js 22.13 or newer automatically.
+  node --version 2>nul
   echo Install it from https://nodejs.org, then double-click this file again.
   start https://nodejs.org
   pause
