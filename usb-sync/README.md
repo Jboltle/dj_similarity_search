@@ -24,6 +24,20 @@ From then on a small background watcher runs at login. It syncs:
 
 You get a notification with what changed.
 
+## What each sync does
+
+1. **Links from your other computers are added here.** If you linked songs on your PC, the
+   Mac gets those links the next time the USB is plugged in, and the reverse.
+2. **Missing songs go into your Linked Tracks folder.** Every linked song that isn't in
+   VirtualDJ's `Folders/Linked Tracks.vdjfolder` is added. Songs already there stay as they are.
+3. **You get a list of songs that aren't downloaded.** It covers linked songs this computer
+   can't play offline: streaming-only tracks, and files that aren't on this computer or the
+   USB (for example a song you downloaded on your PC but not on the Mac). Each one says which
+   computer it was linked on. The list is saved on the USB as
+   `DJLinkSync/not-downloaded-<computer>.txt`.
+   - If a streaming track has a downloaded copy on the USB (the file name includes the
+     title and artist), the folder uses that file instead, and it doesn't count as missing.
+
 ## Run it by hand
 
 ```

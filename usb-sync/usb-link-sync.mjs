@@ -307,16 +307,140 @@ export function sync({ usbRoot, vdjFolder, machine, dryRun = false, log = consol
     store.close();
   }
 
+  // ---- 3. Linked Tracks folder + "not downloaded" report ----
+  const folderReport = updateLinkedFolder({ usbRoot, vdjFolder, extraDb, storeDir, machine, dryRun });
+  report.folder = folderReport;
+
   const line =
     `${now} [${machine}] ${dryRun ? '(dry run) ' : ''}` +
     `computer->USB: +${report.toUsb.links} links; USB->computer: +${report.toComputer.links} links` +
     (report.remapped ? `; ${report.remapped} matched by USB path` : '') +
     (report.needsCheck.length ? `; ${report.needsCheck.length} new USB tracks to check` : '') +
+    `; Linked Tracks folder +${folderReport.added.length}` +
+    (folderReport.notDownloaded.length ? `; ${folderReport.notDownloaded.length} not downloaded` : '') +
     (backup ? `; backup ${path.basename(backup)}` : '');
   log(line);
   for (const f of report.needsCheck) log(`  check in VirtualDJ: ${f}`);
+  for (const s of folderReport.added) log(`  added to Linked Tracks: ${s}`);
+  for (const s of folderReport.notDownloaded) log(`  not downloaded: ${s.label} (${s.reason})`);
   if (!dryRun) fs.appendFileSync(path.join(storeDir, 'sync.log'), line + '\n');
   return report;
+}
+
+// ---------- Linked Tracks folder + not-downloaded report ----------
+const AUDIO_EXT = new Set(['.mp3', '.m4a', '.aac', '.wav', '.aif', '.aiff', '.flac', '.ogg', '.alac', '.mp4', '.wma']);
+const xmlEsc = (s) => String(s).replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+const xmlUnesc = (s) =>
+  String(s).replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
+const words = (s) => String(s ?? '').toLowerCase().normalize('NFKD').replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+
+/** Every audio file on the USB (skips DJLinkSync and hidden/system folders). */
+function scanUsbAudio(usbRoot, maxFiles = 50000) {
+  const out = [];
+  const stack = [usbRoot];
+  while (stack.length && out.length < maxFiles) {
+    const dir = stack.pop();
+    let entries;
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { continue; }
+    for (const e of entries) {
+      if (e.name.startsWith('.') || e.name.startsWith('$') || e.name === 'DJLinkSync' || e.name === 'System Volume Information') continue;
+      const full = path.join(dir, e.name);
+      if (e.isDirectory()) stack.push(full);
+      else if (AUDIO_EXT.has(path.extname(e.name).toLowerCase())) out.push({ full, key: words(path.basename(e.name, path.extname(e.name))) });
+    }
+  }
+  return out;
+}
+
+/** A downloaded copy of a streaming track on the USB: filename has the title and the artist's first word. */
+function findUsbCopy(track, usbAudio) {
+  const title = words(track.title);
+  const artist = words(track.artist).split(' ')[0];
+  if (!title || title.length < 3) return null;
+  const hit = usbAudio.find((f) => f.key.includes(title) && (!artist || f.key.includes(artist)));
+  return hit?.full ?? null;
+}
+
+function updateLinkedFolder({ usbRoot, vdjFolder, extraDb, storeDir, machine, dryRun }) {
+  const result = { path: null, added: [], notDownloaded: [] };
+  const db = new DatabaseSync(extraDb, { readOnly: true });
+  let linked;
+  try {
+    linked = all(db, `SELECT * FROM track_data td WHERE EXISTS
+      (SELECT 1 FROM related_tracks rt WHERE rt.sid1 = td.sid OR rt.sid2 = td.sid)`);
+  } finally {
+    db.close();
+  }
+  // Which computer each link came from (for "added on PC" messages)
+  const origin = new Map();
+  try {
+    const store = new DatabaseSync(path.join(storeDir, 'links.db'), { readOnly: true });
+    for (const t of all(store, 'SELECT sid, seen_on FROM tracks')) origin.set(t.sid, t.seen_on);
+    store.close();
+  } catch {}
+
+  let usbAudio = null;
+  const playable = [];
+  for (const t of linked) {
+    const label = [t.artist, t.title].filter(Boolean).join(' - ') || t.file;
+    const from = origin.get(t.sid);
+    const fromNote = from && from !== machine ? `, linked on ${from}` : '';
+    const file = t.file ?? '';
+    if (file.startsWith('netsearch://')) {
+      usbAudio ??= scanUsbAudio(usbRoot);
+      const copy = findUsbCopy(t, usbAudio);
+      if (copy) playable.push(copy);
+      else {
+        playable.push(file);
+        result.notDownloaded.push({ label, reason: `streaming only${fromNote}`, file });
+      }
+    } else if (file && fs.existsSync(file)) {
+      playable.push(file);
+    } else {
+      // File is not on this computer. Maybe it's on the USB under the same name.
+      usbAudio ??= scanUsbAudio(usbRoot);
+      const name = words(path.basename(norm(file), path.extname(file)));
+      const copy = usbAudio.find((f) => f.key === name)?.full ?? findUsbCopy(t, usbAudio);
+      if (copy) playable.push(copy);
+      else result.notDownloaded.push({ label, reason: `file not on this computer or the USB${fromNote}`, file });
+    }
+  }
+
+  // Add anything missing to <VDJ>/Folders/Linked Tracks.vdjfolder, keeping existing entries.
+  const folderPath = path.join(vdjFolder, 'Folders', 'Linked Tracks.vdjfolder');
+  result.path = folderPath;
+  let xml = fs.existsSync(folderPath)
+    ? fs.readFileSync(folderPath, 'utf8')
+    : '<?xml version="1.0" encoding="UTF-8"?>\n<VirtualFolder noDuplicates="false" name="Linked Tracks">\n</VirtualFolder>\n';
+  const present = new Set([...xml.matchAll(/<song\b[^>]*\bpath="([^"]*)"/gi)].map((m) => norm(xmlUnesc(m[1])).toLowerCase()));
+  const toAdd = [...new Set(playable)].filter((p) => !present.has(norm(p).toLowerCase()));
+  result.added = toAdd;
+
+  if (!dryRun && toAdd.length) {
+    const lines = toAdd.map((p) => ` <song path="${xmlEsc(p)}" />`).join('\n') + '\n';
+    if (/<\/VirtualFolder>/i.test(xml)) xml = xml.replace(/<\/VirtualFolder>/i, `${lines}</VirtualFolder>`);
+    else xml = xml.replace(/<VirtualFolder\b([^>]*)\/>/i, `<VirtualFolder$1>\n${lines}</VirtualFolder>`);
+    fs.mkdirSync(path.dirname(folderPath), { recursive: true });
+    if (fs.existsSync(folderPath)) {
+      const bdir = path.join(storeDir, 'backups', machine);
+      fs.mkdirSync(bdir, { recursive: true });
+      fs.copyFileSync(folderPath, path.join(bdir, 'Linked Tracks.vdjfolder.bak'));
+    }
+    const tmp = folderPath + '.tmp';
+    fs.writeFileSync(tmp, xml);
+    fs.renameSync(tmp, folderPath);
+  }
+
+  // Readable list on the USB, one per computer
+  if (!dryRun) {
+    const listPath = path.join(storeDir, `not-downloaded-${machine}.txt`);
+    const body = result.notDownloaded.length
+      ? `Linked songs this computer (${machine}) can't play offline, as of ${new Date().toLocaleString()}:\n\n` +
+        result.notDownloaded.map((s) => `- ${s.label}  [${s.reason}]`).join('\n') + '\n'
+      : `Every linked song is downloaded on ${machine}.\n`;
+    fs.writeFileSync(listPath, body);
+  }
+  return result;
 }
 
 // ---------- CLI ----------
