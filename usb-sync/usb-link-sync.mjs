@@ -1,0 +1,338 @@
+#!/usr/bin/env node
+/**
+ * usb-link-sync — keep VirtualDJ "Linked Tracks" in sync through a USB drive.
+ *
+ * VirtualDJ stores linked tracks in <VDJ folder>/extra.db on each computer:
+ *   track_data(sid, file, ...)        one row per linked track
+ *   related_tracks(sid1, sid2)        one row per link
+ * Nothing about links is written to the USB, so this script keeps a copy
+ * there (DJLinkSync/links.db) and does a two-way union every time it runs:
+ *   1. computer -> USB : every link on this computer is added to the USB store
+ *   2. USB -> computer : every link in the USB store is added to this computer
+ *
+ * Important details:
+ *   - sids are signed 64-bit integers. They are read and written as BigInt
+ *     everywhere (JS Number would round them and break every link).
+ *   - extra.db is edited IN PLACE, keeping VirtualDJ's own schema (filesize
+ *     column, lyrics table, ...). It is backed up first.
+ *   - Paths on the USB are stored relative to the drive ("USB:/Music/a.mp3"),
+ *     so a different drive letter / mount point on another computer still
+ *     resolves to the same file.
+ *   - Union only: removing a link does not remove it elsewhere (yet).
+ *   - Refuses to run while VirtualDJ is open (it rewrites extra.db on exit).
+ *
+ * Requires Node.js 22.13+ (built-in node:sqlite, no npm install needed).
+ *
+ * Usage:
+ *   node usb-link-sync.mjs [--usb <drive root>] [--vdj <VirtualDJ folder>]
+ *                          [--dry-run] [--skip-vdj-check]
+ */
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+
+let DatabaseSync;
+try {
+  ({ DatabaseSync } = await import('node:sqlite'));
+} catch {
+  console.error('This needs Node.js 22.13 or newer (for the built-in node:sqlite module).');
+  process.exit(2);
+}
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const USB_PREFIX = 'USB:/';
+const KEEP_BACKUPS = 10;
+
+// ---------- args ----------
+function parseArgs(argv) {
+  const out = { dryRun: false, skipVdjCheck: false };
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === '--usb') out.usb = argv[++i];
+    else if (a === '--vdj') out.vdj = argv[++i];
+    else if (a === '--machine') out.machine = argv[++i];
+    else if (a === '--dry-run') out.dryRun = true;
+    else if (a === '--skip-vdj-check') out.skipVdjCheck = true;
+    else throw new Error(`Unknown argument: ${a}`);
+  }
+  return out;
+}
+
+// ---------- locations ----------
+function defaultUsbRoot() {
+  // Script lives at <USB>/DJLinkSync/usb-link-sync.mjs
+  return path.resolve(HERE, '..');
+}
+
+function defaultVdjFolder() {
+  const candidates = [];
+  if (process.platform === 'win32') {
+    if (process.env.LOCALAPPDATA) candidates.push(path.join(process.env.LOCALAPPDATA, 'VirtualDJ'));
+    candidates.push(path.join(os.homedir(), 'AppData', 'Local', 'VirtualDJ'));
+    candidates.push(path.join(os.homedir(), 'Documents', 'VirtualDJ'));
+  } else if (process.platform === 'darwin') {
+    candidates.push(path.join(os.homedir(), 'Library', 'Application Support', 'VirtualDJ'));
+    candidates.push(path.join(os.homedir(), 'Documents', 'VirtualDJ'));
+  } else {
+    candidates.push(path.join(os.homedir(), 'Documents', 'VirtualDJ'));
+  }
+  return candidates.find((d) => fs.existsSync(path.join(d, 'extra.db'))) ?? candidates[0];
+}
+
+function isVirtualDjRunning() {
+  try {
+    if (process.platform === 'win32') {
+      const out = execFileSync('tasklist', ['/FI', 'IMAGENAME eq virtualdj.exe', '/NH'], { encoding: 'utf8' });
+      return /virtualdj\.exe/i.test(out);
+    }
+    execFileSync('pgrep', ['-x', 'VirtualDJ'], { stdio: 'ignore' });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// ---------- path portability ----------
+const norm = (p) => String(p ?? '').replace(/\\/g, '/');
+
+function toPortable(file, usbRoot) {
+  if (!file || file.startsWith('netsearch://')) return null;
+  const f = norm(file);
+  const root = norm(usbRoot).replace(/\/+$/, '') + '/';
+  const caseInsensitive = /^[A-Za-z]:\//.test(root) || process.platform !== 'linux';
+  const hit = caseInsensitive ? f.toLowerCase().startsWith(root.toLowerCase()) : f.startsWith(root);
+  return hit ? USB_PREFIX + f.slice(root.length) : null;
+}
+
+function fromPortable(portable, usbRoot) {
+  const rel = portable.slice(USB_PREFIX.length);
+  const joined = norm(usbRoot).replace(/\/+$/, '') + '/' + rel;
+  return process.platform === 'win32' ? joined.replace(/\//g, '\\') : joined;
+}
+
+const sameFile = (a, b) =>
+  process.platform === 'linux' ? norm(a) === norm(b) : norm(a).toLowerCase() === norm(b).toLowerCase();
+
+// ---------- sqlite helpers (always BigInt for sids) ----------
+function all(db, sql, ...params) {
+  const st = db.prepare(sql);
+  st.setReadBigInts(true);
+  return st.all(...params);
+}
+function columns(db, table) {
+  return all(db, `PRAGMA table_info("${table}")`).map((r) => r.name);
+}
+function hasTable(db, table) {
+  return all(db, `SELECT name FROM sqlite_master WHERE type='table' AND name=?`, table).length > 0;
+}
+const pairKey = (a, b) => (a < b ? `${a}|${b}` : `${b}|${a}`);
+
+// ---------- USB store ----------
+function openStore(storePath) {
+  fs.mkdirSync(path.dirname(storePath), { recursive: true });
+  const db = new DatabaseSync(storePath);
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS tracks (
+      sid           INTEGER PRIMARY KEY,
+      file          TEXT,
+      portable_file TEXT,
+      filesize      INTEGER,
+      artist        TEXT,
+      title         TEXT,
+      remix         TEXT,
+      seen_on       TEXT
+    );
+    CREATE TABLE IF NOT EXISTS pairs (
+      sid1     INTEGER NOT NULL,
+      sid2     INTEGER NOT NULL,
+      added_by TEXT,
+      added_at TEXT,
+      PRIMARY KEY (sid1, sid2)
+    );
+  `);
+  return db;
+}
+
+// ---------- local extra.db ----------
+function readLocal(db) {
+  const tracks = hasTable(db, 'track_data') ? all(db, 'SELECT * FROM track_data') : [];
+  const pairs = hasTable(db, 'related_tracks') ? all(db, 'SELECT sid1, sid2 FROM related_tracks') : [];
+  return { tracks, pairs };
+}
+
+function backupLocal(extraDb, backupDir) {
+  fs.mkdirSync(backupDir, { recursive: true });
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+  const dest = path.join(backupDir, `extra-${stamp}.db`);
+  fs.copyFileSync(extraDb, dest);
+  const old = fs
+    .readdirSync(backupDir)
+    .filter((n) => /^extra-.*\.db$/.test(n))
+    .sort()
+    .reverse()
+    .slice(KEEP_BACKUPS);
+  for (const n of old) fs.rmSync(path.join(backupDir, n), { force: true });
+  return dest;
+}
+
+// ---------- main sync ----------
+export function sync({ usbRoot, vdjFolder, machine, dryRun = false, log = console.log }) {
+  const extraDb = path.join(vdjFolder, 'extra.db');
+  if (!fs.existsSync(extraDb)) throw new Error(`No extra.db found in ${vdjFolder}`);
+  const storeDir = path.join(usbRoot, 'DJLinkSync');
+  const store = openStore(path.join(storeDir, 'links.db'));
+  const now = new Date().toISOString();
+
+  let backup = null;
+  if (!dryRun) backup = backupLocal(extraDb, path.join(storeDir, 'backups', machine));
+
+  const local = new DatabaseSync(extraDb);
+  const report = { machine, toUsb: { tracks: 0, links: 0 }, toComputer: { tracks: 0, links: 0 }, remapped: 0, needsCheck: [] };
+
+  try {
+    const { tracks: localTracks, pairs: localPairs } = readLocal(local);
+    const localBySid = new Map(localTracks.map((t) => [t.sid, t]));
+
+    // ---- 1. computer -> USB ----
+    const storeTracks = new Map(all(store, 'SELECT * FROM tracks').map((t) => [t.sid, t]));
+    const storePairs = new Set(all(store, 'SELECT sid1, sid2 FROM pairs').map((p) => pairKey(p.sid1, p.sid2)));
+    const insTrack = store.prepare(
+      `INSERT INTO tracks (sid, file, portable_file, filesize, artist, title, remix, seen_on)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(sid) DO UPDATE SET
+         portable_file = COALESCE(tracks.portable_file, excluded.portable_file),
+         artist = COALESCE(NULLIF(tracks.artist, ''), excluded.artist),
+         title  = COALESCE(NULLIF(tracks.title, ''),  excluded.title)`
+    );
+    const insPair = store.prepare(`INSERT OR IGNORE INTO pairs (sid1, sid2, added_by, added_at) VALUES (?, ?, ?, ?)`);
+
+    // A file on the USB gets a different sid on each computer. The USB store
+    // keeps ONE sid per USB file (the first one it saw); local sids are
+    // translated to it so the same link is never stored twice.
+    const storeByPortable = new Map();
+    for (const t of storeTracks.values())
+      if (t.portable_file && !storeByPortable.has(t.portable_file)) storeByPortable.set(t.portable_file, t.sid);
+    const toStoreSid = new Map();
+
+    store.exec('BEGIN');
+    for (const t of localTracks) {
+      const portable = toPortable(t.file, usbRoot);
+      const known = portable ? storeByPortable.get(portable) : undefined;
+      if (known !== undefined && known !== t.sid) {
+        toStoreSid.set(t.sid, known);
+        continue;
+      }
+      if (portable) storeByPortable.set(portable, t.sid);
+      if (!storeTracks.has(t.sid)) report.toUsb.tracks++;
+      if (!dryRun)
+        insTrack.run(t.sid, t.file ?? null, portable, t.filesize ?? null,
+          t.artist ?? null, t.title ?? null, t.remix ?? null, machine);
+    }
+    for (const p of localPairs) {
+      const s1 = toStoreSid.get(p.sid1) ?? p.sid1;
+      const s2 = toStoreSid.get(p.sid2) ?? p.sid2;
+      const k = pairKey(s1, s2);
+      if (storePairs.has(k)) continue;
+      storePairs.add(k);
+      report.toUsb.links++;
+      const [a, b] = s1 < s2 ? [s1, s2] : [s2, s1];
+      if (!dryRun) insPair.run(a, b, machine, now);
+    }
+    store.exec(dryRun ? 'ROLLBACK' : 'COMMIT');
+
+    // ---- 2. USB -> computer ----
+    const usbTracks = new Map(all(store, 'SELECT * FROM tracks').map((t) => [t.sid, t]));
+    // In a dry run the store wasn't written; merge in what would have been.
+    for (const t of localTracks) if (!usbTracks.has(t.sid)) usbTracks.set(t.sid, t);
+
+    const trackCols = new Set(columns(local, 'track_data'));
+    const localPairKeys = new Set(localPairs.map((p) => pairKey(p.sid1, p.sid2)));
+
+    // Map a USB-store sid to the sid this computer should use.
+    const resolveSid = (sid) => {
+      if (localBySid.has(sid)) return { sid };
+      const t = usbTracks.get(sid);
+      if (!t) return null;
+      if (t.portable_file) {
+        const here = fromPortable(t.portable_file, usbRoot);
+        const match = localTracks.find((lt) => sameFile(lt.file, here));
+        if (match) {
+          remappedSids.add(sid);
+          return { sid: match.sid };
+        }
+        // VirtualDJ never linked this USB file on this computer. Add it with
+        // the current path; flag it so it can be checked once in VirtualDJ.
+        return { sid, insert: { ...t, file: here }, check: here };
+      }
+      return { sid, insert: t };
+    };
+
+    const cols = ['sid', 'file', 'filesize', 'artist', 'title', 'remix'].filter((c) => trackCols.has(c));
+    const insLocalTrack = local.prepare(
+      `INSERT OR IGNORE INTO track_data (${cols.join(', ')}) VALUES (${cols.map(() => '?').join(', ')})`
+    );
+    const insLocalPair = local.prepare(`INSERT INTO related_tracks (sid1, sid2) VALUES (?, ?)`);
+    const inserted = new Set();
+    const remappedSids = new Set();
+
+    local.exec('BEGIN');
+    for (const p of all(store, 'SELECT sid1, sid2 FROM pairs').concat(dryRun ? localPairs : [])) {
+      const a = resolveSid(p.sid1);
+      const b = resolveSid(p.sid2);
+      if (!a || !b) continue;
+      const k = pairKey(a.sid, b.sid);
+      if (localPairKeys.has(k)) continue;
+      for (const r of [a, b]) {
+        if (r.insert && !inserted.has(r.sid)) {
+          inserted.add(r.sid);
+          report.toComputer.tracks++;
+          if (r.check) report.needsCheck.push(r.check);
+          if (!dryRun) insLocalTrack.run(...cols.map((c) => r.insert[c] ?? null));
+          localBySid.set(r.sid, r.insert);
+        }
+      }
+      localPairKeys.add(k);
+      report.toComputer.links++;
+      if (!dryRun) insLocalPair.run(a.sid, b.sid);
+    }
+    local.exec(dryRun ? 'ROLLBACK' : 'COMMIT');
+    report.remapped = remappedSids.size;
+  } catch (err) {
+    try { local.exec('ROLLBACK'); } catch {}
+    throw err;
+  } finally {
+    local.close();
+    store.close();
+  }
+
+  const line =
+    `${now} [${machine}] ${dryRun ? '(dry run) ' : ''}` +
+    `computer->USB: +${report.toUsb.links} links; USB->computer: +${report.toComputer.links} links` +
+    (report.remapped ? `; ${report.remapped} matched by USB path` : '') +
+    (report.needsCheck.length ? `; ${report.needsCheck.length} new USB tracks to check` : '') +
+    (backup ? `; backup ${path.basename(backup)}` : '');
+  log(line);
+  for (const f of report.needsCheck) log(`  check in VirtualDJ: ${f}`);
+  if (!dryRun) fs.appendFileSync(path.join(storeDir, 'sync.log'), line + '\n');
+  return report;
+}
+
+// ---------- CLI ----------
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  try {
+    const args = parseArgs(process.argv.slice(2));
+    const usbRoot = path.resolve(args.usb ?? defaultUsbRoot());
+    const vdjFolder = path.resolve(args.vdj ?? defaultVdjFolder());
+    const machine = (args.machine ?? os.hostname()).replace(/[^\w.-]/g, '_');
+    if (!args.skipVdjCheck && isVirtualDjRunning()) {
+      console.error('VirtualDJ is open. Close it first; it overwrites extra.db when it quits.');
+      process.exit(3);
+    }
+    sync({ usbRoot, vdjFolder, machine, dryRun: args.dryRun });
+  } catch (err) {
+    console.error(`usb-link-sync failed: ${err.message}`);
+    process.exit(1);
+  }
+}
