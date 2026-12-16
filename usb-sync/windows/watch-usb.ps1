@@ -32,8 +32,8 @@ function Notify($title, $text) {
 }
 
 function Get-Node {
-    # Use the first node.exe that is new enough (22.13+); an older one earlier on PATH is skipped.
-    $check = 'const[a,b]=process.versions.node.split(/[.]/).map(Number);process.exit(a>22||(a===22&&b>=13)?0:1)'
+    # Use the first node.exe that is new enough (18+); an older one earlier on PATH is skipped.
+    $check = 'process.exit(Number(process.versions.node.split(/[.]/)[0])>=18?0:1)'
     $candidates = @(Get-Command node -All -ErrorAction SilentlyContinue | ForEach-Object { $_.Source })
     $candidates += @("$env:ProgramFiles\nodejs\node.exe", "$env:LOCALAPPDATA\Programs\nodejs\node.exe")
     foreach ($p in ($candidates | Select-Object -Unique)) {
@@ -55,7 +55,7 @@ function Test-VirtualDJ { [bool](Get-Process -Name 'virtualdj' -ErrorAction Sile
 
 function Invoke-Sync($root, $reason) {
     $node = Get-Node
-    if (-not $node) { Write-Log 'Node.js 22.13+ not found'; Notify 'DJLinkSync failed' 'Node.js 22.13 or newer is needed. Run Setup-Windows.cmd on the USB again.'; return }
+    if (-not $node) { Write-Log 'Node.js 18+ not found'; Notify 'DJLinkSync failed' 'Node.js 18 or newer is needed. Run Setup-Windows.cmd on the USB again.'; return }
     $script = Join-Path $root 'DJLinkSync\usb-link-sync.mjs'
     Write-Log "sync $root ($reason)"
     $out = (& $node --no-warnings $script --usb $root 2>&1 | ForEach-Object { "$_" }) -join "`n"
@@ -64,7 +64,7 @@ function Invoke-Sync($root, $reason) {
     if ($code -eq 0) {
         $summary = ($out -split "`n")[0] -replace '^\S+ \[[^\]]+\] ', ''
         Notify 'Linked tracks synced' $summary
-    } elseif ($code -ne 3) {
+    } elseif ($code -ne 3 -and $code -ne 4) {
         $reason = ($out -split "`n" | Where-Object { $_.Trim() } | Select-Object -Last 1)
         Notify 'DJLinkSync failed' $reason
     }

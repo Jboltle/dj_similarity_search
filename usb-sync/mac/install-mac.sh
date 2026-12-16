@@ -25,6 +25,6 @@ EOF
 
 launchctl unload "$PLIST" 2>/dev/null || true
 launchctl load "$PLIST"
-command -v node >/dev/null || echo "Warning: Node.js not found. Install Node 22.13+ (brew install node)."
+command -v node >/dev/null || echo "Warning: Node.js not found. Install Node 18+ (brew install node)."
 echo "Installed. Log: $DEST/watcher.log"
 echo "To remove: launchctl unload \"$PLIST\" && rm \"$PLIST\""

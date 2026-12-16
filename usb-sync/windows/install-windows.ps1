@@ -9,7 +9,7 @@ Copy-Item -Force (Join-Path $PSScriptRoot 'watch-usb.ps1') $dest
 Copy-Item -Force (Join-Path $PSScriptRoot 'start-hidden.vbs') $dest
 
 if (-not (Get-Command node -ErrorAction SilentlyContinue)) {
-    Write-Warning 'Node.js was not found. Install Node 22.13 or newer from https://nodejs.org, then plug the USB in again.'
+    Write-Warning 'Node.js was not found. Install Node 18 or newer from https://nodejs.org, then plug the USB in again.'
 }
 
 $taskName = 'DJLinkSync USB watcher'

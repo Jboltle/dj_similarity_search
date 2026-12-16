@@ -21,7 +21,7 @@
  *   - Union only: removing a link does not remove it elsewhere (yet).
  *   - Refuses to run while VirtualDJ is open (it rewrites extra.db on exit).
  *
- * Requires Node.js 22.13+ (built-in node:sqlite, no npm install needed).
+ * Works on Node.js 18+ (uses node:sqlite when present, else the bundled sql.js).
  *
  * Usage:
  *   node usb-link-sync.mjs [--usb <drive root>] [--vdj <VirtualDJ folder>]
@@ -35,18 +35,9 @@ import { fileURLToPath } from 'node:url';
 
 let DatabaseSync;
 try {
-  ({ DatabaseSync } = await import('node:sqlite'));
-} catch {
-  // Node 22.5-22.12 has node:sqlite behind a flag: re-run with it.
-  const [maj, min] = process.versions.node.split('.').map(Number);
-  if ((maj === 22 && min >= 5) || maj === 23) {
-    if (!process.execArgv.includes('--experimental-sqlite')) {
-      const { spawnSync } = await import('node:child_process');
-      const r = spawnSync(process.execPath, ['--experimental-sqlite', '--no-warnings', ...process.execArgv, ...process.argv.slice(1)], { stdio: 'inherit' });
-      process.exit(r.status ?? 1);
-    }
-  }
-  console.error(`Node.js ${process.versions.node} is too old. Install Node.js 22.13 or newer (run the setup file again to update it).`);
+  ({ DatabaseSync } = await import('./sqlite-compat.mjs'));
+} catch (err) {
+  console.error(`Could not load SQLite: ${err.message}`);
   process.exit(2);
 }
 
@@ -191,6 +182,35 @@ export function sync({ usbRoot, vdjFolder, machine, dryRun = false, log = consol
   const extraDb = path.join(vdjFolder, 'extra.db');
   if (!fs.existsSync(extraDb)) throw new Error(`No extra.db found in ${vdjFolder}`);
   const storeDir = path.join(usbRoot, 'DJLinkSync');
+  fs.mkdirSync(storeDir, { recursive: true });
+  const releaseLock = takeLock(path.join(storeDir, 'sync.lock'));
+  try {
+    return syncLocked({ usbRoot, vdjFolder, machine, dryRun, log, extraDb, storeDir });
+  } finally {
+    releaseLock();
+  }
+}
+
+/** Only one sync at a time per USB (the watcher and a manual run can overlap). */
+function takeLock(lockPath) {
+  try {
+    const fd = fs.openSync(lockPath, 'wx');
+    fs.writeSync(fd, String(process.pid));
+    fs.closeSync(fd);
+  } catch (err) {
+    if (err.code !== 'EEXIST') throw err;
+    const ageMs = Date.now() - fs.statSync(lockPath).mtimeMs;
+    if (ageMs < 3 * 60 * 1000) {
+      const e = new Error('Another sync is already running for this USB.');
+      e.code = 'ELOCKED';
+      throw e;
+    }
+    fs.writeFileSync(lockPath, String(process.pid)); // stale lock from a crashed run
+  }
+  return () => fs.rmSync(lockPath, { force: true });
+}
+
+function syncLocked({ usbRoot, vdjFolder, machine, dryRun, log, extraDb, storeDir }) {
   const store = openStore(path.join(storeDir, 'links.db'));
   const now = new Date().toISOString();
 
@@ -312,8 +332,10 @@ export function sync({ usbRoot, vdjFolder, machine, dryRun = false, log = consol
     try { local.exec('ROLLBACK'); } catch {}
     throw err;
   } finally {
-    local.close();
-    store.close();
+    let closeErr = null;
+    try { local.close(); } catch (e) { closeErr = e; }
+    try { store.close(); } catch (e) { closeErr ??= e; }
+    if (closeErr) throw closeErr;
   }
 
   // ---- 3. Linked Tracks folder + "not downloaded" report ----
@@ -465,6 +487,10 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     }
     sync({ usbRoot, vdjFolder, machine, dryRun: args.dryRun });
   } catch (err) {
+    if (err.code === 'ELOCKED') {
+      console.log(err.message);
+      process.exit(4);
+    }
     console.error(`usb-link-sync failed: ${err.message}`);
     process.exit(1);
   }

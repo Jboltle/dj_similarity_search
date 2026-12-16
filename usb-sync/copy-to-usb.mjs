@@ -17,10 +17,10 @@ if (!drive || !fs.existsSync(drive)) {
 const dest = path.join(drive, 'DJLinkSync');
 fs.mkdirSync(dest, { recursive: true });
 fs.copyFileSync(path.join(here, 'usb-link-sync.mjs'), path.join(dest, 'usb-link-sync.mjs'));
-for (const sub of ['windows', 'mac']) {
+for (const sub of ['windows', 'mac', 'vendor']) {
   fs.cpSync(path.join(here, sub), path.join(dest, sub), { recursive: true });
 }
-for (const f of ['README.md', 'Setup-Windows.cmd', 'Setup-Mac.command', 'check-node.cjs']) {
+for (const f of ['README.md', 'Setup-Windows.cmd', 'Setup-Mac.command', 'check-node.cjs', 'sqlite-compat.mjs']) {
   fs.copyFileSync(path.join(here, f), path.join(dest, f));
 }
 fs.chmodSync(path.join(dest, 'Setup-Mac.command'), 0o755);

@@ -19,7 +19,7 @@ run_sync() {
   local out; out=$(node --no-warnings "$vol/DJLinkSync/usb-link-sync.mjs" --usb "$vol" 2>&1); local code=$?
   log "$out"
   if [ $code -eq 0 ]; then notify "Linked tracks synced" "$(echo "$out" | head -1 | sed -E 's/^[^ ]+ \[[^]]+\] //')"
-  elif [ $code -ne 3 ]; then notify "DJLinkSync failed" "$(echo "$out" | tail -1 | tr -d '"')"; fi
+  elif [ $code -ne 3 ] && [ $code -ne 4 ]; then notify "DJLinkSync failed" "$(echo "$out" | tail -1 | tr -d '"')"; fi
 }
 
 # volumes that have the sync tool
