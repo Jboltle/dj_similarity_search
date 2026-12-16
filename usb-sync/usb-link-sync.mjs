@@ -353,7 +353,8 @@ function syncLocked({ usbRoot, vdjFolder, machine, dryRun, log, extraDb, storeDi
   log(line);
   for (const f of report.needsCheck) log(`  check in VirtualDJ: ${f}`);
   for (const s of folderReport.added) log(`  added to Linked Tracks: ${s}`);
-  for (const s of folderReport.notDownloaded) log(`  not downloaded: ${s.label} (${s.reason})`);
+  for (const s of folderReport.notDownloaded)
+    log(`  not downloaded: ${s.label} (${s.reason})` + (s.maybe ? ` - maybe the same as "${s.maybe}" on the USB` : ''));
   if (!dryRun) fs.appendFileSync(path.join(storeDir, 'sync.log'), line + '\n');
   return report;
 }
@@ -363,7 +364,19 @@ const AUDIO_EXT = new Set(['.mp3', '.m4a', '.aac', '.wav', '.aif', '.aiff', '.fl
 const xmlEsc = (s) => String(s).replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 const xmlUnesc = (s) =>
   String(s).replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
-const words = (s) => String(s ?? '').toLowerCase().normalize('NFKD').replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+const STOP = new Set(['feat', 'ft', 'featuring', 'with', 'x', 'and', 'the', 'a', 'of', 'official', 'audio', 'video',
+  'lyrics', 'lyric', 'remix', 'mp3', 'm4a', 'wav', 'flac', 'aac', 'prod', 'by', 'explicit', 'clean', 'version', 'remastered']);
+/** Lowercase word list: accents folded, censored words (f***ing) dropped, $ -> s. */
+const words = (s) =>
+  String(s ?? '')
+    .replace(/\S*\*\S*/g, ' ')
+    .normalize('NFKD')
+    .replace(/\p{M}/gu, '')
+    .toLowerCase()
+    .replace(/\$/g, 's')
+    .split(/[^\p{L}\p{N}]+/u)
+    .filter(Boolean);
+const coreWords = (s) => words(s).filter((w) => !STOP.has(w) && !(w.length === 1 && !/\d/.test(w)));
 
 /** Every audio file on the USB (skips DJLinkSync and hidden/system folders). */
 function scanUsbAudio(usbRoot, maxFiles = 50000) {
@@ -377,19 +390,56 @@ function scanUsbAudio(usbRoot, maxFiles = 50000) {
       if (e.name.startsWith('.') || e.name.startsWith('$') || e.name === 'DJLinkSync' || e.name === 'System Volume Information') continue;
       const full = path.join(dir, e.name);
       if (e.isDirectory()) stack.push(full);
-      else if (AUDIO_EXT.has(path.extname(e.name).toLowerCase())) out.push({ full, key: words(path.basename(e.name, path.extname(e.name))) });
+      else if (AUDIO_EXT.has(path.extname(e.name).toLowerCase())) {
+        out.push({ full, name: e.name, tokens: new Set(words(path.basename(e.name, path.extname(e.name)))) });
+      }
     }
   }
   return out;
 }
 
-/** A downloaded copy of a streaming track on the USB: filename has the title and the artist's first word. */
+/**
+ * Find a downloaded copy of a linked track among the USB's audio files.
+ * Word order, "feat./with" credits, punctuation and extensions don't matter.
+ *   match    every title word and at least one artist word are in the file name
+ *   possible most title words match (shown in the report, not used in the folder)
+ */
 function findUsbCopy(track, usbAudio) {
-  const title = words(track.title);
-  const artist = words(track.artist).split(' ')[0];
-  if (!title || title.length < 3) return null;
-  const hit = usbAudio.find((f) => f.key.includes(title) && (!artist || f.key.includes(artist)));
-  return hit?.full ?? null;
+  // Some tracks have artist and title swapped in their tags, so try both ways.
+  const sources = [[track.title, track.artist], [track.artist, track.title]];
+  const file = track.file ?? '';
+  if (file && !file.startsWith('netsearch://')) {
+    const base = path.basename(norm(file), path.extname(file));
+    sources.push([base, '']);
+  }
+  const squash = (x) => words(x).join('');
+  let best = null;
+  for (const [titleText, artistText] of sources) {
+    const title = [...new Set(coreWords(titleText))];
+    // Artist names, squashed so "Speaker Knockerz" = "SpeakerKnockerz" and "F.L.Y." = "FLY".
+    const artists = String(artistText ?? '')
+      .split(/,|&|\bfeat\.?|\bft\.?|\bfeaturing\b|\bwith\b|\sx\s/i)
+      .map(squash)
+      .filter((a) => a.length >= 2);
+    if (!title.length) continue;
+    for (const f of usbAudio) {
+      f.squashed ??= [...f.tokens].join('');
+      const hit = (w) => f.tokens.has(w) || (w.length >= 3 && f.squashed.includes(w));
+      const tHit = title.filter(hit).length / title.length;
+      const aHit = artists.length ? artists.filter((a) => f.squashed.includes(a)).length / artists.length : 1;
+      // A long title that matches completely ("sheck wes mo bamba") is enough even if the
+      // artist field is an uploader name.
+      const aOk = aHit > 0 || (tHit === 1 && title.length >= 3);
+      const score = tHit * 0.75 + aHit * 0.25;
+      if (!best || score > best.score || (score === best.score && aOk && !best.aOk)) {
+        best = { score, tHit, aHit, aOk, full: f.full, name: f.name };
+      }
+    }
+  }
+  if (!best) return null;
+  if (best.tHit === 1 && best.aOk) return { kind: 'match', ...best };
+  if (best.tHit >= 0.4 && best.aHit > 0) return { kind: 'possible', ...best };
+  return null;
 }
 
 function updateLinkedFolder({ usbRoot, vdjFolder, extraDb, storeDir, machine, dryRun }) {
@@ -410,31 +460,32 @@ function updateLinkedFolder({ usbRoot, vdjFolder, extraDb, storeDir, machine, dr
     store.close();
   } catch {}
 
-  let usbAudio = null;
+  const usbAudio = scanUsbAudio(usbRoot);
   const playable = [];
+  const seen = new Set();
+  result.possible = [];
   for (const t of linked) {
     const label = [t.artist, t.title].filter(Boolean).join(' - ') || t.file;
     const from = origin.get(t.sid);
     const fromNote = from && from !== machine ? `, linked on ${from}` : '';
     const file = t.file ?? '';
-    if (file.startsWith('netsearch://')) {
-      usbAudio ??= scanUsbAudio(usbRoot);
-      const copy = findUsbCopy(t, usbAudio);
-      if (copy) playable.push(copy);
-      else {
-        playable.push(file);
-        result.notDownloaded.push({ label, reason: `streaming only${fromNote}`, file });
-      }
-    } else if (file && fs.existsSync(file)) {
+    const streaming = file.startsWith('netsearch://');
+    if (!streaming && file && fs.existsSync(file)) {
       playable.push(file);
-    } else {
-      // File is not on this computer. Maybe it's on the USB under the same name.
-      usbAudio ??= scanUsbAudio(usbRoot);
-      const name = words(path.basename(norm(file), path.extname(file)));
-      const copy = usbAudio.find((f) => f.key === name)?.full ?? findUsbCopy(t, usbAudio);
-      if (copy) playable.push(copy);
-      else result.notDownloaded.push({ label, reason: `file not on this computer or the USB${fromNote}`, file });
+      continue;
     }
+    const copy = findUsbCopy(t, usbAudio);
+    if (process.env.DJLINKSYNC_DEBUG && copy) console.log(`  [${copy.kind}] ${label}  ->  ${copy.name}`);
+    if (copy?.kind === 'match') {
+      playable.push(copy.full);
+      continue;
+    }
+    if (streaming) playable.push(file);
+    const key = label.toLowerCase();
+    if (seen.has(key)) continue; // same song linked more than once
+    seen.add(key);
+    const reason = streaming ? `streaming only${fromNote}` : `file not on this computer or the USB${fromNote}`;
+    result.notDownloaded.push({ label, reason, file, maybe: copy?.kind === 'possible' ? copy.name : null });
   }
 
   // Add anything missing to <VDJ>/Folders/Linked Tracks.vdjfolder, keeping existing entries.
@@ -467,7 +518,7 @@ function updateLinkedFolder({ usbRoot, vdjFolder, extraDb, storeDir, machine, dr
     const listPath = path.join(storeDir, `not-downloaded-${machine}.txt`);
     const body = result.notDownloaded.length
       ? `Linked songs this computer (${machine}) can't play offline, as of ${new Date().toLocaleString()}:\n\n` +
-        result.notDownloaded.map((s) => `- ${s.label}  [${s.reason}]`).join('\n') + '\n'
+        result.notDownloaded.map((s) => `- ${s.label}  [${s.reason}]` + (s.maybe ? `\n    maybe the same as: ${s.maybe}` : '')).join('\n') + '\n'
       : `Every linked song is downloaded on ${machine}.\n`;
     fs.writeFileSync(listPath, body);
   }
