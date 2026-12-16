@@ -20,5 +20,8 @@ fs.copyFileSync(path.join(here, 'usb-link-sync.mjs'), path.join(dest, 'usb-link-
 for (const sub of ['windows', 'mac']) {
   fs.cpSync(path.join(here, sub), path.join(dest, sub), { recursive: true });
 }
-fs.copyFileSync(path.join(here, 'README.md'), path.join(dest, 'README.md'));
-console.log(`Copied to ${dest}. Now run the installer for this computer from there (see README.md).`);
+for (const f of ['README.md', 'Setup-Windows.cmd', 'Setup-Mac.command']) {
+  fs.copyFileSync(path.join(here, f), path.join(dest, f));
+}
+fs.chmodSync(path.join(dest, 'Setup-Mac.command'), 0o755);
+console.log(`Copied to ${dest}. On each computer, double-click Setup-Windows.cmd or Setup-Mac.command in that folder once.`);

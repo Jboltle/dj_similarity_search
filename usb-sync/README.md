@@ -8,15 +8,13 @@ plugged in and whenever VirtualDJ closes.
 
 ## Setup
 
-1. Install **Node.js 22.13 or newer** on each computer (nodejs.org, or `brew install node`).
-2. Put the tool on the USB, from this repo:
-   ```
-   npm run usb:setup -- E:\
-   ```
-   (Use your USB's drive letter, or `/Volumes/<name>` on a Mac.)
-3. On **each computer** you DJ on, run the installer from the USB once:
-   - Windows: `powershell -ExecutionPolicy Bypass -File E:\DJLinkSync\windows\install-windows.ps1`
-   - Mac: `bash /Volumes/<USB>/DJLinkSync/mac/install-mac.sh`
+1. Copy the `DJLinkSync` folder to the top level of your USB (so it's at `E:\DJLinkSync`).
+   From this repo you can run `npm run usb:setup -- E:\` to do that.
+2. On **each computer**, open that folder on the USB and double-click once:
+   - Windows: **Setup-Windows.cmd**
+   - Mac: **Setup-Mac.command** (if macOS blocks it, right-click it and choose Open)
+
+   It installs Node.js if needed, sets up the background watcher and runs the first sync.
 
 From then on a small background watcher runs at login. It syncs:
 - when you plug the USB in (if VirtualDJ is open, it waits until you close it)
